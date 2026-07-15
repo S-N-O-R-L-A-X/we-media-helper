@@ -1,5 +1,7 @@
 import * as E from "effect/Effect";
+import { Schedule } from "effect";
 import {
+  TiebaServerError,
   TiebaClient,
   initClient,
   getClient,
@@ -36,35 +38,84 @@ function getCurrentUserId() {
   });
 }
 
-/** 获取当前用户最新 N 条贴子 */
+/** 获取当前用户最新 N 个主题帖（用户为贴主） */
 function getCurrentUserLatestPosts(count = 10) {
   return E.gen(function* () {
     const uid = yield* getCurrentUserId();
-    const posts = yield* getUserPost(uid, [1, 1], true);
-    return posts.slice(0, count);
+    const posts = yield* getUserPost(uid, [1, 100], true);
+    const seen = new Set();
+    return posts
+      .filter((p) => !p.affiliated)
+      .filter((p) => {
+        if (seen.has(p.postId)) return false;
+        seen.add(p.postId);
+        return true;
+      })
+      .slice(0, count);
   });
 }
 
-/** 向当前用户最新的一条贴子添加评论 */
-function commentOnCurrentPost() {
+/** 获取当前用户一段时间内发布的所有主题帖（用户为贴主）
+ *  @param startTime - 起始时间（unix 秒）
+ *  @param endTime   - 结束时间（unix 秒） */
+function getCurrentUserPostsByTimeRange(startTime = 0, endTime = Date.now()) {
   return E.gen(function* () {
-    const posts = yield* getCurrentUserLatestPosts(1);
-    const post = posts[0];
-    if (!post) throw new Error("没有找到贴子");
+    const uid = yield* getCurrentUserId();
+    const result = [];
 
-    const result = yield* addPost({
-      fname: post.forumName,
-      fid: post.forumId,
-      tid: Number(post.threadId),
-      content: "产品来源于三国杀官旗店",
+    for (let page = 1; page <= 200; page++) {
+      const posts = yield* getUserPost(uid, page, true);
+      if (!posts || posts.length === 0) break;
+
+      const matched = posts.filter(
+        (p) => !p.affiliated && p.createTime >= startTime && p.createTime <= endTime,
+      );
+      result.push(...matched);
+
+      const oldest = posts[posts.length - 1];
+      if (oldest.createTime < startTime) break;
+    }
+
+    const seen = new Set();
+    return result.filter((p) => {
+      if (seen.has(p.postId)) return false;
+      seen.add(p.postId);
+      return true;
     });
-    return result;
+  });
+}
+
+const RETRY_SCHEDULE = Schedule.whileInput(
+  (err) => err instanceof TiebaServerError && err.code === 220901,
+  Schedule.recurs(3, Schedule.exponential("5 seconds")),
+);
+
+function sendBatchComment(posts, content) {
+  return E.gen(function* () {
+    const results = [];
+    for (const post of posts) {
+      if (!post) throw new Error("没有找到贴子");
+
+      const result = yield* E.retry(
+        addPost({
+          fname: post.forumName,
+          fid: post.forumId,
+          tid: Number(post.threadId),
+          content,
+        }),
+        { schedule: RETRY_SCHEDULE },
+      );
+      results.push(result);
+      yield* E.sleep("5 seconds");
+    }
+    return results;
   });
 }
 
 async function main() {
   try {
-    const result = await E.runPromise(commentOnCurrentPost());
+    const posts = await E.runPromise(getCurrentUserPostsByTimeRange(new Date("2026-06-25")));
+    const result = await E.runPromise(sendBatchComment(posts, "你觉得如何呢？"));
     console.log("评论成功:", JSON.stringify(result, null, 2));
   } catch (error) {
     console.error("Error:", error);
