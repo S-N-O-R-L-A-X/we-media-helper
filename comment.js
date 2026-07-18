@@ -47,8 +47,9 @@ function getCurrentUserLatestPosts(count = 10) {
     return posts
       .filter((p) => !p.affiliated)
       .filter((p) => {
-        if (seen.has(p.postId)) return false;
-        seen.add(p.postId);
+        const key = p.forumId + '|' + p.title;
+        if (seen.has(key)) return false;
+        seen.add(key);
         return true;
       })
       .slice(0, count);
@@ -56,11 +57,19 @@ function getCurrentUserLatestPosts(count = 10) {
 }
 
 /** 获取当前用户一段时间内发布的所有主题帖（用户为贴主）
- *  @param startTime - 起始时间（unix 秒）
- *  @param endTime   - 结束时间（unix 秒） */
-function getCurrentUserPostsByTimeRange(startTime = 0, endTime = Date.now()) {
+ *  @param startTime - 起始时间（Date、时间戳或日期字符串）
+ *  @param endTime   - 结束时间（Date、时间戳或日期字符串） */
+function getCurrentUserPostsByTimeRange(startTime, endTime) {
+  function toTs(t, fallback) {
+    if (t == null) return fallback;
+    if (t instanceof Date) return Math.floor(t.getTime() / 1000);
+    if (typeof t === "number") return Math.floor(t);
+    return Math.floor(new Date(t).getTime() / 1000);
+  }
   return E.gen(function* () {
     const uid = yield* getCurrentUserId();
+    const start = toTs(startTime, 0);
+    const end = toTs(endTime, Math.floor(Date.now() / 1000));
     const result = [];
 
     for (let page = 1; page <= 200; page++) {
@@ -68,18 +77,19 @@ function getCurrentUserPostsByTimeRange(startTime = 0, endTime = Date.now()) {
       if (!posts || posts.length === 0) break;
 
       const matched = posts.filter(
-        (p) => !p.affiliated && p.createTime >= startTime && p.createTime <= endTime,
+        (p) => !p.affiliated && p.createTime >= start && p.createTime <= end,
       );
       result.push(...matched);
 
       const oldest = posts[posts.length - 1];
-      if (oldest.createTime < startTime) break;
+      if (oldest.createTime < start) break;
     }
 
     const seen = new Set();
     return result.filter((p) => {
-      if (seen.has(p.postId)) return false;
-      seen.add(p.postId);
+      const key = p.forumId + '|' + p.title;
+      if (seen.has(key)) return false;
+      seen.add(key);
       return true;
     });
   });
@@ -111,6 +121,8 @@ function sendBatchComment(posts, content) {
     return results;
   });
 }
+
+const sentences=["你觉得如何呢？"]
 
 async function main() {
   try {
