@@ -5,10 +5,10 @@ import {
   TiebaClient,
   initClient,
   getClient,
-  getUserPost,
   getUserInfo,
   addPost,
 } from "tieba.js";
+import { getUserThreadsByTimeRange } from "./user-posts.js";
 
 initClient(new TiebaClient({ bduss: process.env.BDUSS ?? "" }));
 
@@ -42,17 +42,10 @@ function getCurrentUserId() {
 function getCurrentUserLatestPosts(count = 10) {
   return E.gen(function* () {
     const uid = yield* getCurrentUserId();
-    const posts = yield* getUserPost(uid, [1, 100], true);
-    const seen = new Set();
-    return posts
-      .filter((p) => !p.affiliated)
-      .filter((p) => {
-        const key = p.forumId + '|' + p.title;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .slice(0, count);
+    const posts = yield* getUserThreadsByTimeRange(uid, undefined, undefined, {
+      maxPages: Math.max(1, Math.ceil(count / 60)),
+    });
+    return posts.slice(0, count);
   });
 }
 
@@ -60,38 +53,9 @@ function getCurrentUserLatestPosts(count = 10) {
  *  @param startTime - 起始时间（Date、时间戳或日期字符串）
  *  @param endTime   - 结束时间（Date、时间戳或日期字符串） */
 function getCurrentUserPostsByTimeRange(startTime, endTime) {
-  function toTs(t, fallback) {
-    if (t == null) return fallback;
-    if (t instanceof Date) return Math.floor(t.getTime() / 1000);
-    if (typeof t === "number") return Math.floor(t);
-    return Math.floor(new Date(t).getTime() / 1000);
-  }
   return E.gen(function* () {
     const uid = yield* getCurrentUserId();
-    const start = toTs(startTime, 0);
-    const end = toTs(endTime, Math.floor(Date.now() / 1000));
-    const result = [];
-
-    for (let page = 1; page <= 200; page++) {
-      const posts = yield* getUserPost(uid, page, true);
-      if (!posts || posts.length === 0) break;
-
-      const matched = posts.filter(
-        (p) => !p.affiliated && p.createTime >= start && p.createTime <= end,
-      );
-      result.push(...matched);
-
-      const oldest = posts[posts.length - 1];
-      if (oldest.createTime < start) break;
-    }
-
-    const seen = new Set();
-    return result.filter((p) => {
-      const key = p.forumId + '|' + p.title;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    return yield* getUserThreadsByTimeRange(uid, startTime, endTime);
   });
 }
 
@@ -103,8 +67,12 @@ const RETRY_SCHEDULE = Schedule.whileInput(
 function sendBatchComment(posts, content) {
   return E.gen(function* () {
     const results = [];
+    const failures = [];
     for (const post of posts) {
-      if (!post) throw new Error("没有找到贴子");
+      if (!post) {
+        failures.push({ post, error: new Error("没有找到贴子") });
+        continue;
+      }
 
       const result = yield* E.retry(
         addPost({
@@ -114,21 +82,32 @@ function sendBatchComment(posts, content) {
           content,
         }),
         { schedule: RETRY_SCHEDULE },
+      ).pipe(
+        E.catchAll((error) => {
+          failures.push({ post, error });
+          return E.succeed(null);
+        }),
       );
-      results.push(result);
-      yield* E.sleep("5 seconds");
+      if (result) results.push(result);
+      yield* E.sleep("10 seconds");
     }
-    return results;
+    return { results, failures };
   });
 }
 
-const sentences=["你觉得如何呢？"]
+const sentences = ["你觉得如何呢？", "喜欢的话，不妨点个赞留个言支持一下哦～", "产品来源于三国杀官旗店"]
 
 async function main() {
   try {
-    const posts = await E.runPromise(getCurrentUserPostsByTimeRange(new Date("2026-06-25")));
-    const result = await E.runPromise(sendBatchComment(posts, "你觉得如何呢？"));
-    console.log("评论成功:", JSON.stringify(result, null, 2));
+    const posts = await E.runPromise(getCurrentUserPostsByTimeRange(new Date("2026-12-28")));
+    const result = await E.runPromise(sendBatchComment(posts, sentences[1]));
+    console.log("评论成功:", JSON.stringify(result.results, null, 2));
+    if (result.failures.length > 0) {
+      console.log("失败跳过:", JSON.stringify(result.failures.map((f) => f.post.threadId), null, 2));
+      for (const f of result.failures) {
+        console.error("失败原因:", f.post.threadId, f.error);
+      }
+    }
   } catch (error) {
     console.error("Error:", error);
   }
