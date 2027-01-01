@@ -59,16 +59,41 @@ function getCurrentUserPostsByTimeRange(startTime, endTime) {
   });
 }
 
+/** 只是“操作太频繁”，等一会儿可以重试 */
+const RETRYABLE_CODES = new Set([220901]);
+/** 出现这些字样说明账号被限制，继续请求只会加重处罚，必须立刻停下 */
+const FATAL_HINTS = ["封禁", "封号", "禁止", "验证码", "登录", "异常", "受限"];
+
 const RETRY_SCHEDULE = Schedule.whileInput(
-  (err) => err instanceof TiebaServerError && err.code === 220901,
-  Schedule.recurs(3, Schedule.exponential("5 seconds")),
+  (err) => err instanceof TiebaServerError && RETRYABLE_CODES.has(Number(err.code)),
+  Schedule.recurs(2, Schedule.exponential("30 seconds")),
 );
+
+function classifyError(error) {
+  if (!(error instanceof TiebaServerError)) return "transient";
+  if (RETRYABLE_CODES.has(Number(error.code))) return "retryable";
+  const text = String(error.msg ?? "");
+  if (FATAL_HINTS.some((hint) => text.includes(hint))) return "fatal";
+  // 未知业务错误同样视为致命：不确认原因时不要继续刷请求
+  return "fatal";
+}
+
+/** 两次回复之间的间隔，默认 30 秒，可用 COMMENT_INTERVAL_MS 调整 */
+const COMMENT_INTERVAL_MS = Math.max(
+  10000,
+  Number(process.env.COMMENT_INTERVAL_MS ?? 30000) || 30000,
+);
+/** 单次运行最多回复多少条，避免短时间内大批量操作 */
+const MAX_COMMENTS = Math.max(1, Number(process.env.MAX_COMMENTS ?? 5) || 5);
 
 function sendBatchComment(posts, content) {
   return E.gen(function* () {
     const results = [];
     const failures = [];
-    for (const post of posts) {
+    let aborted = false;
+    let fatalError = null;
+
+    for (const post of posts.slice(0, MAX_COMMENTS)) {
       if (!post) {
         failures.push({ post, error: new Error("没有找到贴子") });
         continue;
@@ -85,13 +110,19 @@ function sendBatchComment(posts, content) {
       ).pipe(
         E.catchAll((error) => {
           failures.push({ post, error });
+          if (classifyError(error) === "fatal") {
+            aborted = true;
+            fatalError = error;
+          }
           return E.succeed(null);
         }),
       );
+
+      if (aborted) break;
       if (result) results.push(result);
-      yield* E.sleep("10 seconds");
+      yield* E.sleep(COMMENT_INTERVAL_MS);
     }
-    return { results, failures };
+    return { results, failures, aborted, fatalError };
   });
 }
 
@@ -100,16 +131,25 @@ const sentences = ["你觉得如何呢？", "喜欢的话，不妨点个赞留�
 async function main() {
   try {
     const posts = await E.runPromise(getCurrentUserPostsByTimeRange(new Date("2026-12-28")));
+    console.log(`待回复主题帖: ${posts.length} 个（本次最多 ${MAX_COMMENTS} 个）`);
     const result = await E.runPromise(sendBatchComment(posts, sentences[1]));
     console.log("评论成功:", JSON.stringify(result.results, null, 2));
     if (result.failures.length > 0) {
-      console.log("失败跳过:", JSON.stringify(result.failures.map((f) => f.post.threadId), null, 2));
+      console.log("失败跳过:", JSON.stringify(result.failures.map((f) => f.post?.threadId ?? null), null, 2));
       for (const f of result.failures) {
-        console.error("失败原因:", f.post.threadId, f.error);
+        console.error("失败原因:", f.post?.threadId ?? "-", f.error?.message ?? f.error);
       }
     }
+    if (result.aborted) {
+      console.error(
+        "\n已中止本次运行：账号被贴吧限制，请先到贴吧 App/网页确认封禁或禁言状态，等待解封或申诉后再运行。",
+      );
+      console.error("首次致命错误:", result.fatalError?.message ?? result.fatalError);
+      process.exitCode = 1;
+    }
   } catch (error) {
-    console.error("Error:", error);
+    console.error("Error:", error?.message ?? error);
+    process.exitCode = 1;
   }
 }
 
